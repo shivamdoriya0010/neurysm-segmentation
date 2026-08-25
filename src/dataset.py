@@ -65,28 +65,58 @@ class SubjectRecord:
     num_aneurysms: int
 
 
-def _find_scan_file(subject_dir: str) -> Optional[str]:
-    """
-    Finds the raw angio scan for a subject, under sub-XXX/ses-*/anat/.
-    Handles both .nii and .nii.gz (the real download has a mix of both).
-    """
-    pattern_gz = os.path.join(subject_dir, "ses-*", "anat", "*angio.nii.gz")
-    pattern_plain = os.path.join(subject_dir, "ses-*", "anat", "*angio.nii")
+def _find_scan_for_session(subject_dir: str, session_id: str) -> Optional[str]:
+    """Finds the raw angio scan for one specific subject+session (both .nii/.nii.gz)."""
+    pattern_gz = os.path.join(subject_dir, session_id, "anat", "*angio.nii.gz")
+    pattern_plain = os.path.join(subject_dir, session_id, "anat", "*angio.nii")
     matches = glob.glob(pattern_gz) + glob.glob(pattern_plain)
-    if not matches:
-        return None
-    # If a subject somehow has multiple sessions still present, take the
-    # earliest by sorting the path string (session folders are YYYYMMDD-named,
-    # so alphabetical sort == chronological sort).
-    matches.sort()
-    return matches[0]
+    return sorted(matches)[0] if matches else None
+
+
+def _find_sessions_with_masks(derivatives_root: str, subject_id: str) -> List[str]:
+    """
+    Finds which session(s) for a subject actually have at least one VALID
+    mask file (i.e. a real file whose name matches this subject_id, not just
+    a "Nifti Aneurysm Only" folder that happens to exist).
+
+    Checking folder existence alone is not enough: a real data artifact was
+    found where one subject's mask file ends up nested inside a DIFFERENT
+    subject's derivatives folder (e.g. a sub-014-named file appearing inside
+    sub-039's directory tree, in an earlier, differently-dated session
+    folder). If sessions were ranked by folder existence alone, the earliest
+    such "impostor" session could get picked over a later session that
+    actually contains that subject's real mask -- which is exactly what
+    happened for sub-039. So this function fully applies the same
+    subject_id filename filter used in _find_mask_files() before deciding a
+    session "counts", and only sessions with at least one genuinely-matching
+    file are returned.
+    """
+    subject_derivatives_dir = os.path.join(derivatives_root, subject_id)
+    if not os.path.isdir(subject_derivatives_dir):
+        return []
+    candidate_session_dirs = sorted(
+        d for d in glob.glob(os.path.join(subject_derivatives_dir, "ses-*"))
+        if os.path.isdir(os.path.join(d, "anat", "Nifti Aneurysm Only"))
+    )
+    valid_sessions = []
+    for session_dir in candidate_session_dirs:
+        session_id = os.path.basename(session_dir)
+        if _find_mask_files(derivatives_root, subject_id, session_id):
+            valid_sessions.append(session_id)
+    return valid_sessions
 
 
 def _find_mask_files(derivatives_root: str, subject_id: str, session_id: str) -> List[str]:
     """
-    Finds all "Nifti Aneurysm Only" mask files for one subject+session,
+    Finds all "Nifti Aneurysm Only" mask files for one confirmed subject+session,
     recursively (to handle the doubly-nested folder artifact where each
     .nii file sits inside a folder of the same name).
+
+    Filters matches to require the filename itself starts with the correct
+    subject_id -- this guards against a real data artifact discovered in the
+    upload, where sub-002's derivatives folder was found nested inside
+    sub-001's directory tree. Without this filename check, a naive recursive
+    glob under sub-001's folder could incorrectly pick up sub-002's mask file.
 
     Returns a list because some subjects have multiple aneurysms -> multiple
     mask files, which get merged later in load_subject_volumes().
@@ -96,14 +126,13 @@ def _find_mask_files(derivatives_root: str, subject_id: str, session_id: str) ->
     )
     if not os.path.isdir(search_dir):
         return []
-    # recursive glob handles the "foo.nii/foo.nii" double-nesting transparently
     matches = glob.glob(os.path.join(search_dir, "**", "*.nii"), recursive=True)
     matches += glob.glob(os.path.join(search_dir, "**", "*.nii.gz"), recursive=True)
-    # de-duplicate and drop any path that is itself a directory (defensive,
-    # in case glob matches an intermediate folder whose name happens to end
-    # in .nii due to the nesting artifact)
-    matches = sorted(set(m for m in matches if os.path.isfile(m)))
-    return matches
+    matches = [
+        m for m in matches
+        if os.path.isfile(m) and os.path.basename(m).startswith(subject_id)
+    ]
+    return sorted(set(matches))
 
 
 def build_subject_index(dataset_root: str = DATASET_ROOT) -> List[SubjectRecord]:
@@ -120,19 +149,28 @@ def build_subject_index(dataset_root: str = DATASET_ROOT) -> List[SubjectRecord]
     )
 
     records = []
+    skipped_no_mask_session = []
     skipped_no_scan = []
     skipped_no_mask = []
 
     for subject_dir in subject_dirs:
         subject_id = os.path.basename(subject_dir)
 
-        scan_path = _find_scan_file(subject_dir)
+        # Find mask-bearing sessions FIRST (see docstring on
+        # _find_sessions_with_masks for why the order matters).
+        mask_sessions = _find_sessions_with_masks(derivatives_root, subject_id)
+        if not mask_sessions:
+            skipped_no_mask_session.append(subject_id)
+            continue
+
+        # If multiple sessions have masks, take the earliest annotated one
+        # (alphabetical sort == chronological, since sessions are YYYYMMDD).
+        session_id = mask_sessions[0]
+
+        scan_path = _find_scan_for_session(subject_dir, session_id)
         if scan_path is None:
             skipped_no_scan.append(subject_id)
             continue
-
-        # session_id is embedded in the scan filename's parent folder path
-        session_id = scan_path.split(os.sep)[-3]  # .../sub-XXX/ses-YYYY/anat/file
 
         mask_paths = _find_mask_files(derivatives_root, subject_id, session_id)
         if not mask_paths:
@@ -150,11 +188,16 @@ def build_subject_index(dataset_root: str = DATASET_ROOT) -> List[SubjectRecord]
         )
 
     print(f"Built subject index: {len(records)} usable subjects "
-          f"(scan + at least one mask).")
+          f"(scan + at least one mask, correctly matched by session).")
+    if skipped_no_mask_session:
+        print(f"  Skipped (no session has any mask at all -- genuine gap in "
+              f"annotation, not a bug): {skipped_no_mask_session}")
     if skipped_no_scan:
-        print(f"  Skipped (no scan found): {skipped_no_scan}")
+        print(f"  Skipped (mask session found, but no matching scan file "
+              f"for that session -- worth investigating): {skipped_no_scan}")
     if skipped_no_mask:
-        print(f"  Skipped (no mask found): {skipped_no_mask}")
+        print(f"  Skipped (mask session found, but glob found no files -- "
+              f"worth investigating): {skipped_no_mask}")
     multi_aneurysm = [r.subject_id for r in records if r.num_aneurysms > 1]
     if multi_aneurysm:
         print(f"  Subjects with multiple aneurysms (masks merged via OR): {multi_aneurysm}")
