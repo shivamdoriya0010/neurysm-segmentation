@@ -278,7 +278,7 @@ def load_subject_volumes(record: SubjectRecord) -> dict:
 
 
 def get_train_transforms(patch_size: tuple = (64, 64, 64), pos: int = 2, neg: int = 1,
-                          num_samples: int = 2) -> Compose:
+                         num_samples: int = 2) -> Compose:
     """
     Training transform pipeline: normalization + foreground-biased patch
     sampling + augmentation.
@@ -313,6 +313,38 @@ def get_train_transforms(patch_size: tuple = (64, 64, 64), pos: int = 2, neg: in
             mode=("bilinear", "nearest"),  # nearest for label to keep it binary
         ),
         RandGaussianNoised(keys=["image"], prob=0.2, mean=0.0, std=0.05),
+    ])
+
+
+def get_val_patch_transforms(patch_size: tuple = (64, 64, 64)) -> Compose:
+    """
+    Lightweight validation transform pipeline used DURING training (per-epoch
+    checks) -- crops a single fixed-size patch per volume instead of running
+    the full volume through the model, avoiding the memory blowup that a
+    direct full-volume forward pass causes on large scans (some volumes in
+    this dataset are up to 640x565x400).
+
+    This gives a fast, low-memory, rough proxy of validation performance
+    during training. It is NOT the final reportable metric -- real evaluation
+    should use infer.py's proper sliding-window inference over the FULL
+    volume (see get_val_transforms() below, used post-training via infer.py),
+    which is what should actually be reported as your project's headline
+    F1/Dice number.
+    """
+    return Compose([
+        EnsureChannelFirstd(keys=["image", "label"], channel_dim=0),
+        Orientationd(keys=["image", "label"], axcodes="RAS", labels=None),
+        NormalizeIntensityd(keys=["image"], nonzero=True, channel_wise=True),
+        RandCropByPosNegLabeld(
+            keys=["image", "label"],
+            label_key="label",
+            spatial_size=patch_size,
+            pos=1,
+            neg=1,
+            num_samples=1,
+            image_key="image",
+            image_threshold=0,
+        ),
     ])
 
 
