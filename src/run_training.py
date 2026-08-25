@@ -16,6 +16,7 @@ as `!python src/run_training.py` if the repo is cloned there.
 import os
 import random
 import sys
+from dataset import get_val_patch_transforms  # add this import at the top
 
 import torch
 from torch.utils.data import DataLoader
@@ -92,7 +93,7 @@ def main():
         train_records,
         get_train_transforms(patch_size=patch_size, pos=2, neg=1, num_samples=1),
     )
-   from dataset import get_val_patch_transforms  # add this import at the top
+   
 
 val_dataset = AneurysmDataset(
     val_records,
