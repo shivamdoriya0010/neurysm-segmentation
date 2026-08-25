@@ -92,10 +92,12 @@ def main():
         train_records,
         get_train_transforms(patch_size=patch_size, pos=2, neg=1, num_samples=1),
     )
-    val_dataset = AneurysmDataset(
-        val_records,
-        get_val_transforms(),  # NOTE: full volumes, not patches -- see caveat below
-    )
+   from dataset import get_val_patch_transforms  # add this import at the top
+
+val_dataset = AneurysmDataset(
+    val_records,
+    get_val_patch_transforms(patch_size=patch_size),
+)
 
     # IMPORTANT CAVEAT, worth knowing for interviews: get_val_transforms()
     # does NOT crop to a fixed patch size, so val_dataset returns full,
