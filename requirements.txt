@@ -1,0 +1,13 @@
+
+torch
+torchvision
+torchaudio
+monai
+nibabel
+numpy
+matplotlib
+wandb
+fastapi
+uvicorn
+pydantic
+pyyaml

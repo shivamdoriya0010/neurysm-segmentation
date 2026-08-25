@@ -1,1 +1,0 @@
-# neurysm-segmentation
