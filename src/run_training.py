@@ -25,7 +25,7 @@ from dataset import (
     build_subject_index,
     AneurysmDataset,
     get_train_transforms,
-    get_val_transforms,
+    get_val_patch_transforms,
     DATASET_ROOT,
 )
 from model import UNet3D
@@ -94,20 +94,18 @@ def main():
     )
     val_dataset = AneurysmDataset(
         val_records,
-        get_val_transforms(),  # NOTE: full volumes, not patches -- see caveat below
+        get_val_patch_transforms(patch_size=patch_size),
     )
 
-    # IMPORTANT CAVEAT, worth knowing for interviews: get_val_transforms()
-    # does NOT crop to a fixed patch size, so val_dataset returns full,
-    # variably-sized volumes. train.py's validate_one_epoch() runs these
-    # through the model with a single direct forward pass, NOT sliding-window
-    # inference -- meaning during-training validation Dice is only a rough,
-    # fast proxy for real performance, not the final reportable metric.
-    # Real evaluation (with proper sliding-window inference via infer.py and
-    # full voxel/lesion metrics via metrics.py) should be run separately on
-    # the best checkpoint, not read off this quick per-epoch validation number.
-    # Practically, since full volumes vary in size and a batch_size>1 would
-    # fail on mismatched shapes, val batch_size must stay at 1.
+    # Per-epoch validation during training uses fixed-size PATCHES (same
+    # mechanism as training), not full volumes -- a direct full-volume
+    # forward pass caused a confirmed CUDA out-of-memory error on this
+    # dataset's larger scans (up to 640x565x400) on a 14-16GB GPU. This
+    # patch-based validation is a fast, low-memory, rough proxy only.
+    # The REAL, reportable evaluation metric comes from running
+    # evaluate.py separately after training, which uses infer.py's proper
+    # sliding-window inference over full volumes plus metrics.py's full
+    # voxel/lesion-level metrics -- not this per-epoch number.
 
     train_loader = DataLoader(
         train_dataset, batch_size=2, shuffle=True, num_workers=2, pin_memory=True
