@@ -3,28 +3,37 @@ Dataset loading for the Royal Brisbane TOF-MRA Intracranial Aneurysm Database
 (OpenNeuro ds005096), as uploaded to Kaggle at:
 /kaggle/input/datasets/shivamdoriya/aneurysm-tofmra-dataset/
 
-Handles three real structural quirks discovered by inspecting the actual
-uploaded data (not assumed -- verified via os.walk on the live Kaggle path):
+Handles real structural quirks discovered by inspecting the actual uploaded
+data (not assumed -- verified via os.walk on the live Kaggle path):
 
 1. Doubly-nested file paths: each mask .nii file sits inside a folder of the
    SAME name (e.g. ".../foo.nii/foo.nii") -- an artifact of the --dir-mode zip
    upload. Handled with recursive globbing rather than assuming a fixed depth.
 
-2. Multiple aneurysms per patient: some subjects (e.g. sub-012, sub-015,
-   sub-020, sub-048) have multiple separate mask files (Aneurysm1, Aneurysm2,
-   ...) since that patient has more than one distinct aneurysm. These are
-   merged into a single combined binary mask per subject via logical OR,
-   since the model predicts one unified "aneurysm vs. not" map per scan.
+2. Multiple aneurysms per patient: some subjects have multiple separate mask
+   files (Aneurysm1, Aneurysm2, ...) since that patient has more than one
+   distinct aneurysm. These are merged into a single combined binary mask per
+   subject via logical OR.
 
-3. One inconsistent filename (sub-018: "Aneurysm-with-Parent-Artery" sitting
-   inside the "Nifti Aneurysm Only" folder) -- accepted since it's the only
-   mask available for that subject, flagged here and in the README as a known
-   data-quality note rather than silently treated as identical to the rest.
+3. Cross-subject file contamination: one subject's mask file was found nested
+   inside a DIFFERENT subject's derivatives folder. Guarded against by
+   requiring mask filenames to start with the correct subject_id, and by only
+   accepting a session as "valid" if it has at least one genuinely-matching
+   file (not just an existing folder).
+
+4. Scan/mask shape mismatches: some subjects have a mask whose voxel grid
+   shape does not match their scan's shape (e.g. sub-046:
+   scan=(304,261,232), mask=(304,261,114)) -- likely the mask was drawn on a
+   different acquisition protocol scan (e.g. "highres" vs "tra") than the one
+   matched by session, or is a resampled/cropped mask that doesn't align 1:1
+   with the raw scan grid. Validated upfront during indexing (cheap
+   header-only read via nibabel) so this is caught and skipped BEFORE
+   training starts, rather than crashing mid-epoch deep inside a DataLoader
+   worker.
 
 Only raw scan (.nii/.nii.gz) and mask files under "Nifti Aneurysm Only" are
 used -- 3D Model (.stl), Slicer (.nrrd), and "Nifti with Parent Artery"
-subfolders are intentionally ignored (not needed for voxel-wise binary
-segmentation, and were the main cause of the earlier disk-space issues).
+subfolders are intentionally ignored.
 """
 
 import glob
@@ -81,15 +90,12 @@ def _find_sessions_with_masks(derivatives_root: str, subject_id: str) -> List[st
 
     Checking folder existence alone is not enough: a real data artifact was
     found where one subject's mask file ends up nested inside a DIFFERENT
-    subject's derivatives folder (e.g. a sub-014-named file appearing inside
-    sub-039's directory tree, in an earlier, differently-dated session
-    folder). If sessions were ranked by folder existence alone, the earliest
-    such "impostor" session could get picked over a later session that
-    actually contains that subject's real mask -- which is exactly what
-    happened for sub-039. So this function fully applies the same
-    subject_id filename filter used in _find_mask_files() before deciding a
-    session "counts", and only sessions with at least one genuinely-matching
-    file are returned.
+    subject's derivatives folder. If sessions were ranked by folder existence
+    alone, the earliest such "impostor" session could get picked over a later
+    session that actually contains that subject's real mask. So this function
+    fully applies the same subject_id filename filter used in
+    _find_mask_files() before deciding a session "counts", and only sessions
+    with at least one genuinely-matching file are returned.
     """
     subject_derivatives_dir = os.path.join(derivatives_root, subject_id)
     if not os.path.isdir(subject_derivatives_dir):
@@ -113,10 +119,8 @@ def _find_mask_files(derivatives_root: str, subject_id: str, session_id: str) ->
     .nii file sits inside a folder of the same name).
 
     Filters matches to require the filename itself starts with the correct
-    subject_id -- this guards against a real data artifact discovered in the
-    upload, where sub-002's derivatives folder was found nested inside
-    sub-001's directory tree. Without this filename check, a naive recursive
-    glob under sub-001's folder could incorrectly pick up sub-002's mask file.
+    subject_id -- this guards against the cross-subject contamination
+    artifact described in the module docstring.
 
     Returns a list because some subjects have multiple aneurysms -> multiple
     mask files, which get merged later in load_subject_volumes().
@@ -138,8 +142,9 @@ def _find_mask_files(derivatives_root: str, subject_id: str, session_id: str) ->
 def build_subject_index(dataset_root: str = DATASET_ROOT) -> List[SubjectRecord]:
     """
     Scans the dataset root and builds a list of SubjectRecord, one per subject
-    that has BOTH a raw scan and at least one mask file. Subjects missing
-    either are skipped (logged, not silently dropped) -- this is the single
+    that has a scan, at least one shape-compatible mask file, correctly
+    matched by session. Subjects failing any check are skipped (logged,
+    categorized by reason, not silently dropped) -- this is the single
     source of truth for "which subjects are actually usable for training."
     """
     derivatives_root = os.path.join(dataset_root, "derivatives")
@@ -152,8 +157,7 @@ def build_subject_index(dataset_root: str = DATASET_ROOT) -> List[SubjectRecord]
     skipped_no_mask_session = []
     skipped_no_scan = []
     skipped_no_mask = []
-    skipped_shape_mismatch = []
-    skipped_shape_mismatch = []
+    skipped_shape_mismatch = []  # list of (subject_id, scan_shape, mismatched_mask_shapes) tuples
 
     for subject_dir in subject_dirs:
         subject_id = os.path.basename(subject_dir)
@@ -179,47 +183,26 @@ def build_subject_index(dataset_root: str = DATASET_ROOT) -> List[SubjectRecord]
             skipped_no_mask.append(subject_id)
             continue
 
-        # Validate scan/mask shape compatibility HERE, upfront, rather than
-        # discovering it mid-training via a DataLoader crash (which is what
-        # happened for sub-046: scan and mask had different slice counts,
-        # likely because the mask was drawn on a different acquisition
-        # protocol scan -- e.g. "highres" vs "tra" -- than the one this
-        # indexer matched by session). nib.load() only reads the header here,
-        # not the full voxel data, so this check is cheap even across all
-        # subjects.
-        try:
-            scan_shape = nib.load(scan_path).shape
-            shape_ok = True
-            for mask_path in mask_paths:
-                mask_shape = nib.load(mask_path).shape
-                if mask_shape != scan_shape:
-                    shape_ok = False
-                    break
-        except Exception as e:
-            print(f"  Warning: could not read header for {subject_id}: {e}")
-            shape_ok = False
-
-        if not shape_ok:
-            skipped_shape_mismatch.append(subject_id)
-            continue
-
         # Fast shape-compatibility check using only the NIfTI header (does
         # NOT load full voxel data -- nib.load() is lazy, .shape reads just
         # the header, so this is cheap enough to run on every subject here).
         # A real mismatch was found in practice (sub-046: scan depth=232,
         # mask depth=114) -- almost certainly a resampled/cropped mask that
         # doesn't correspond 1:1 with the raw scan grid. Rather than crash
-        # mid-training on this (which is what happened before this check was
-        # added -- caught by the shape assertion in load_subject_volumes(),
-        # but only 47 batches into real GPU training, wasting that compute),
-        # we screen it out here at index-build time instead, cheaply and
-        # upfront, so training never even starts with a broken subject queued.
-        scan_shape = nib.load(scan_path).shape
-        mask_shapes = [nib.load(m).shape for m in mask_paths]
-        if any(ms != scan_shape for ms in mask_shapes):
-            skipped_shape_mismatch.append(
-                (subject_id, scan_shape, [ms for ms in mask_shapes if ms != scan_shape])
-            )
+        # mid-training on this (which happened before this check was added,
+        # wasting real GPU compute), we screen it out here at index-build
+        # time instead, cheaply and upfront.
+        try:
+            scan_shape = nib.load(scan_path).shape
+            mask_shapes = [nib.load(m).shape for m in mask_paths]
+        except Exception as e:
+            print(f"  Warning: could not read header for {subject_id}: {e}")
+            skipped_shape_mismatch.append((subject_id, None, [str(e)]))
+            continue
+
+        mismatched = [ms for ms in mask_shapes if ms != scan_shape]
+        if mismatched:
+            skipped_shape_mismatch.append((subject_id, scan_shape, mismatched))
             continue
 
         records.append(
@@ -244,14 +227,10 @@ def build_subject_index(dataset_root: str = DATASET_ROOT) -> List[SubjectRecord]
         print(f"  Skipped (mask session found, but glob found no files -- "
               f"worth investigating): {skipped_no_mask}")
     if skipped_shape_mismatch:
-        print(f"  Skipped (scan/mask shape mismatch -- likely mask drawn on a "
-              f"different acquisition protocol than the matched scan, a real "
-              f"data-quality limitation of this dataset, not a code bug): "
-              f"{skipped_shape_mismatch}")
-    if skipped_shape_mismatch:
         print(f"  Skipped (scan/mask voxel grid shape mismatch -- likely a "
-              f"resampled or cropped mask that doesn't align 1:1 with the "
-              f"raw scan; needs re-registration to fix, not attempted here):")
+              f"resampled/cropped mask or a mask drawn on a different "
+              f"acquisition protocol scan than the one matched by session; "
+              f"a real data-quality limitation of this dataset, not a code bug):")
         for sub_id, scan_shape, mismatched_mask_shapes in skipped_shape_mismatch:
             print(f"    {sub_id}: scan={scan_shape}, mask(s)={mismatched_mask_shapes}")
     multi_aneurysm = [r.subject_id for r in records if r.num_aneurysms > 1]
@@ -279,9 +258,9 @@ def load_subject_volumes(record: SubjectRecord) -> dict:
         mask_img = nib.load(mask_path)
         mask_array = mask_img.get_fdata().astype(np.float32)
         if mask_array.shape != scan_array.shape:
-            # Defensive check -- a mismatched mask/scan shape would silently
-            # corrupt training if not caught here. Flag loudly rather than
-            # attempt a risky auto-resize.
+            # Defensive backstop -- build_subject_index() should already have
+            # filtered these out, but this fails loudly rather than silently
+            # corrupting data if that upstream check is ever bypassed.
             raise ValueError(
                 f"Shape mismatch for {record.subject_id}: "
                 f"scan={scan_array.shape}, mask={mask_array.shape} ({mask_path})"
@@ -308,15 +287,15 @@ def get_train_transforms(patch_size: tuple = (64, 64, 64), pos: int = 2, neg: in
     sampling + augmentation. Operates on dicts with "image"/"label" keys,
     matching what load_subject_volumes() produces.
 
-    pos/neg control the foreground-biased sampling ratio discussed earlier:
-    with pos=2, neg=1, roughly 2/3 of extracted patches are centered on
-    aneurysm (foreground) voxels, despite them being <0.1% of the full
-    volume -- without this, uniform random cropping would yield almost
-    entirely empty patches given the extreme class imbalance.
+    pos/neg control the foreground-biased sampling ratio: with pos=2, neg=1,
+    roughly 2/3 of extracted patches are centered on aneurysm (foreground)
+    voxels, despite them being a tiny fraction of the full volume -- without
+    this, uniform random cropping would yield almost entirely empty patches
+    given the extreme class imbalance.
     """
     return Compose([
         EnsureChannelFirstd(keys=["image", "label"], channel_dim=0),
-        Orientationd(keys=["image", "label"], axcodes="RAS"),
+        Orientationd(keys=["image", "label"], axcodes="RAS", labels=None),
         NormalizeIntensityd(keys=["image"], nonzero=True, channel_wise=True),
         RandCropByPosNegLabeld(
             keys=["image", "label"],
@@ -403,12 +382,6 @@ class AneurysmDataset(Dataset):
     """
     Wraps a list of SubjectRecords with a MONAI transform pipeline, producing
     batches shaped exactly as train.py expects: {"image": tensor, "mask": tensor}.
-
-    Note the key rename from MONAI's "label" convention to train.py's "mask"
-    convention at the very end of __getitem__ -- this keeps dataset.py and
-    train.py each internally consistent with their own established naming
-    (MONAI transform docs use "label", train.py was written using "mask")
-    without needing to touch the already-tested train.py.
     """
 
     def __init__(self, records: List[SubjectRecord], transforms: Compose):
@@ -424,11 +397,10 @@ class AneurysmDataset(Dataset):
         transformed = self.transforms(data_dict)
 
         # RandCropByPosNegLabeld with num_samples > 1 returns a LIST of dicts
-        # (multiple patches from one volume). For simplicity in this Dataset
-        # wrapper, if num_samples > 1 was used upstream, only the first patch
-        # is returned here -- a full implementation would flatten this at the
-        # DataLoader level via a custom collate_fn, noted as a known
-        # simplification rather than silently mishandled.
+        # (multiple patches from one volume). For simplicity, if num_samples
+        # > 1 was used upstream, only the first patch is returned here -- a
+        # known simplification (a full implementation would flatten this at
+        # the DataLoader level via a custom collate_fn).
         if isinstance(transformed, list):
             transformed = transformed[0]
 
@@ -440,10 +412,6 @@ class AneurysmDataset(Dataset):
 
 
 if __name__ == "__main__":
-    # Sanity check against the REAL dataset structure on Kaggle. This will
-    # only succeed when run inside the Kaggle notebook with the dataset
-    # attached -- on any other machine it will correctly report "0 usable
-    # subjects" since DATASET_ROOT won't exist, which is expected and fine.
     print(f"Looking for dataset at: {DATASET_ROOT}")
     if not os.path.isdir(DATASET_ROOT):
         print("Dataset root not found on this machine -- run this inside the "
