@@ -36,6 +36,8 @@ MANIFEST
 pip-log.txt
 pip-delete-this-directory.txt
 
+
+!checkpoints/*_best.pth
 # Unit test / coverage reports
 htmlcov/
 .tox/
